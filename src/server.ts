@@ -3,6 +3,24 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import { WebSocket, WebSocketServer } from 'ws';
+import { authenticate, consumeSocketTicket, introspectAuthorization, issueSocketTicket, type Principal, type SocketGrant } from './session-auth.js';
+
+const socketGrants = new WeakMap<WebSocket, SocketGrant>();
+
+function guardSocketSession(socket: WebSocket, grant: SocketGrant) {
+  socketGrants.set(socket, grant);
+  let checking = false;
+  const timer = setInterval(() => {
+    if (checking) return;
+    checking = true;
+    void introspectAuthorization(grant.authorization)
+      .then(principal => { if (!principal || principal.principalId !== grant.principalId) socket.close(1008, 'Session expired'); })
+      .catch(() => socket.close(1008, 'Session unavailable'))
+      .finally(() => { checking = false; });
+  }, 30_000);
+  timer.unref();
+  socket.once('close', () => clearInterval(timer));
+}
 
 type JsonRecord = Record<string, unknown>;
 
@@ -106,7 +124,7 @@ function corsHeaders(origin: string) {
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     Vary: 'Origin',
   };
 }
@@ -125,7 +143,7 @@ async function readJsonBody(request: IncomingMessage) {
   return parsed as JsonRecord;
 }
 
-async function issueLivekitToken(request: IncomingMessage, response: ServerResponse, origin?: string) {
+async function issueLivekitToken(request: IncomingMessage, response: ServerResponse, principal: Principal, origin?: string) {
   if (!livekitRooms) {
     return json(response, 503, { error: 'SFU_NOT_CONFIGURED' }, origin);
   }
@@ -133,7 +151,7 @@ async function issueLivekitToken(request: IncomingMessage, response: ServerRespo
   try {
     const body = await readJsonBody(request);
     const roomId = sanitizeRoomId(body.roomId);
-    const displayName = sanitizeDisplayName(body.displayName);
+    const displayName = sanitizeDisplayName(principal.username);
     if (!roomId || !displayName) return json(response, 400, { error: 'INVALID_JOIN' }, origin);
 
     await livekitRooms.createRoom({
@@ -272,8 +290,9 @@ function joinRoom(socket: WebSocket, message: JsonRecord) {
   }
 
   const roomId = sanitizeRoomId(message.roomId);
-  const displayName = sanitizeDisplayName(message.displayName);
-  if (!roomId || !displayName) {
+  const grant = socketGrants.get(socket);
+  const displayName = sanitizeDisplayName(grant?.username);
+  if (!roomId || !displayName || grant?.roomId !== roomId) {
     send(socket, { type: 'error', code: 'INVALID_JOIN', message: 'Sala o nombre inválido.' });
     return;
   }
@@ -347,11 +366,34 @@ const server = createServer(async (request: IncomingMessage, response: ServerRes
       timestamp: new Date().toISOString(),
     }, origin);
   }
+  let principal: Principal | null = null;
+  if (url.pathname.startsWith('/api/')) {
+    try {
+      principal = await authenticate(request);
+    } catch {
+      return json(response, 503, { error: 'SESSION_UNAVAILABLE' }, origin);
+    }
+    if (!principal) return json(response, 401, { error: 'UNAUTHENTICATED' }, origin);
+  }
+  if (request.method === 'POST' && url.pathname === '/api/ws-ticket' && principal) {
+    try {
+      const body = await readJsonBody(request);
+      const roomId = sanitizeRoomId(body.roomId);
+      const path = body.path;
+      if (!roomId || (path !== '/ws' && path !== '/whiteboard')) {
+        return json(response, 400, { error: 'INVALID_TICKET_REQUEST' }, origin);
+      }
+      return json(response, 200, issueSocketTicket(principal, path, roomId, request.headers.authorization!), origin);
+    } catch (error) {
+      return json(response, error instanceof Error && error.message === 'TICKET_CAPACITY' ? 503 : 400,
+        { error: 'TICKET_UNAVAILABLE' }, origin);
+    }
+  }
   if (request.method === 'GET' && url.pathname === '/api/ice-servers') {
     return json(response, 200, { iceServers: makeIceServers() }, origin);
   }
   if (request.method === 'POST' && url.pathname === '/api/livekit/token') {
-    return issueLivekitToken(request, response, origin);
+    return issueLivekitToken(request, response, principal!, origin);
   }
   if (request.method === 'POST' && url.pathname === '/api/livekit/resolve-room') {
     return resolveLivekitRoom(request, response, origin);
@@ -369,20 +411,31 @@ server.on('upgrade', (request, socket, head) => {
     socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
     return socket.destroy();
   }
+  const grant = consumeSocketTicket(request, url.pathname);
+  if (!grant) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+    return socket.destroy();
+  }
   if (url.pathname === '/whiteboard') {
     const roomId = sanitizeRoomId(url.searchParams.get('roomId'));
     const displayName = sanitizeDisplayName(url.searchParams.get('displayName'));
-    if (!roomId || !displayName) {
+    if (!roomId || !displayName || roomId !== grant.roomId) {
       socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       return socket.destroy();
     }
-    return whiteboardWebSocketServer.handleUpgrade(request, socket, head, ws => whiteboardWebSocketServer.emit('connection', ws, request));
+    return whiteboardWebSocketServer.handleUpgrade(request, socket, head, ws => {
+      guardSocketSession(ws, grant);
+      whiteboardWebSocketServer.emit('connection', ws, request);
+    });
   }
   if (url.pathname !== '/ws') {
     socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
     return socket.destroy();
   }
-  webSocketServer.handleUpgrade(request, socket, head, ws => webSocketServer.emit('connection', ws, request));
+  webSocketServer.handleUpgrade(request, socket, head, ws => {
+    guardSocketSession(ws, grant);
+    webSocketServer.emit('connection', ws, request);
+  });
 });
 
 function sendWhiteboard(client: WhiteboardClient, message: JsonRecord) {
@@ -425,7 +478,7 @@ function leaveWhiteboard(socket: WebSocket) {
 whiteboardWebSocketServer.on('connection', (socket, request) => {
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
   const roomId = sanitizeRoomId(url.searchParams.get('roomId'))!;
-  const displayName = sanitizeDisplayName(url.searchParams.get('displayName'))!;
+  const displayName = sanitizeDisplayName(socketGrants.get(socket)?.username)!;
   const room = whiteboardRooms.get(roomId) ?? { open: false, elements: new Map<string, JsonRecord>(), clients: new Map<string, WhiteboardClient>() };
   if (room.clients.size >= 10) return socket.close(1008, 'Whiteboard room full');
   if (room.cleanupTimer) {
