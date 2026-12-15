@@ -1,5 +1,11 @@
 # Helios Instant Conferences Backend
 
+## Sesión de Caribbean One
+
+Los endpoints de `/api/` requieren el access token de Session Service en `Authorization: Bearer`. Configura `SESSION_INTROSPECTION_URL` con la dirección privada de introspección y `SESSION_INTERNAL_TOKEN` con el secreto del servidor de sesiones. Si no están disponibles, las operaciones protegidas se rechazan.
+
+Para abrir `/ws` o `/whiteboard`, solicita primero `POST /api/ws-ticket` con `path` y `roomId` usando el access token. El navegador abre el socket con los subprotocolos `caribbean-session` y `ticket.<ticket>`. El ticket dura 30 segundos, se consume una sola vez y queda ligado a la ruta y sala. El servidor vuelve a comprobar la sesión cada 30 segundos. El access token nunca se incluye en la URL.
+
 Servidor liviano de señalización WebSocket para el MVP de conferencias de Caribbean One.
 
 ## Alcance actual

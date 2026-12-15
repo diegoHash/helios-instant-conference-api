@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import WebSocket from 'ws';
@@ -8,6 +9,18 @@ const port = 18787;
 const origin = 'http://localhost:5173';
 const baseUrl = `http://127.0.0.1:${port}`;
 let server;
+let sessionServer;
+const authorization = 'Bearer test-access-token';
+
+async function socketProtocols(path, roomId) {
+  const response = await fetch(`${baseUrl}/api/ws-ticket`, {
+    method: 'POST', headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, roomId }),
+  });
+  assert.equal(response.status, 200);
+  const { ticket } = await response.json();
+  return ['caribbean-session', `ticket.${ticket}`];
+}
 
 async function waitForServer() {
   for (let attempt = 0; attempt < 120; attempt += 1) {
@@ -22,18 +35,20 @@ async function waitForServer() {
   throw new Error('Test server did not start');
 }
 
-function openSocket() {
+async function openSocket() {
+  const protocols = await socketProtocols('/ws', 'test-room');
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin });
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, protocols, { origin });
     socket.once('open', () => resolve(socket));
     socket.once('error', reject);
   });
 }
 
-function openWhiteboardSocket(roomId, displayName, expectedTypes = []) {
+async function openWhiteboardSocket(roomId, displayName, expectedTypes = []) {
+  const protocols = await socketProtocols('/whiteboard', roomId);
   return new Promise((resolve, reject) => {
     const params = new URLSearchParams({ roomId, displayName });
-    const socket = new WebSocket(`ws://127.0.0.1:${port}/whiteboard?${params}`, { origin });
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/whiteboard?${params}`, protocols, { origin });
     const messages = expectedTypes.map(type => nextMessage(socket, type));
     socket.once('open', () => resolve({ socket, messages }));
     socket.once('error', reject);
@@ -69,6 +84,14 @@ function nextMatchingMessage(socket, predicate, description) {
 }
 
 test.before(async () => {
+  sessionServer = createServer((request, response) => {
+    if (request.headers.authorization !== authorization || request.headers['x-session-internal-token'] !== 'test-internal') {
+      response.writeHead(401).end();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ principalId: '1', username: 'tester' }));
+  });
+  await new Promise(resolve => sessionServer.listen(0, '127.0.0.1', resolve));
   server = spawn(process.execPath, ['dist/server.js'], {
     cwd: process.cwd(),
     env: {
@@ -79,6 +102,8 @@ test.before(async () => {
       STUN_URLS: 'stun:turn.example.test:3478',
       TURN_URLS: 'turn:turn.example.test:3478?transport=udp',
       TURN_SHARED_SECRET: 'test-secret-not-for-production',
+      SESSION_INTROSPECTION_URL: `http://127.0.0.1:${sessionServer.address().port}/internal/v1/introspect`,
+      SESSION_INTERNAL_TOKEN: 'test-internal',
     },
     stdio: 'ignore',
   });
@@ -87,22 +112,51 @@ test.before(async () => {
 
 test.after(() => {
   server?.kill('SIGTERM');
+  sessionServer?.close();
 });
 
 test('health and temporary TURN credentials are available', async () => {
   const health = await fetch(`${baseUrl}/health`).then(response => response.json());
   assert.equal(health.status, 'ok');
 
-  const configuration = await fetch(`${baseUrl}/api/ice-servers`, { headers: { Origin: origin } }).then(response => response.json());
+  const configuration = await fetch(`${baseUrl}/api/ice-servers`, { headers: { Origin: origin, Authorization: authorization } }).then(response => response.json());
   assert.equal(configuration.iceServers.length, 2);
   assert.match(configuration.iceServers[1].username, /^\d+:/);
   assert.ok(configuration.iceServers[1].credential);
 });
 
+test('conference endpoints reject missing and invalid sessions', async () => {
+  assert.equal((await fetch(`${baseUrl}/api/ice-servers`)).status, 401);
+  assert.equal((await fetch(`${baseUrl}/api/ice-servers`, { headers: { Authorization: 'Bearer invalid' } })).status, 401);
+  const response = await fetch(`${baseUrl}/api/ws-ticket`, {
+    method: 'POST', headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: '/other', roomId: 'test-room' }),
+  });
+  assert.equal(response.status, 400);
+});
+
+test('socket tickets are scoped to a path and can be used only once', async () => {
+  const protocols = await socketProtocols('/ws', 'test-room');
+  const connect = path => new Promise(resolve => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}${path}`, protocols, { origin });
+    socket.once('open', () => { socket.close(); resolve(true); });
+    socket.once('error', () => resolve(false));
+  });
+  assert.equal(await connect('/ws'), true);
+  assert.equal(await connect('/ws'), false);
+  const wrongPath = await socketProtocols('/ws', 'test-room');
+  const response = await new Promise(resolve => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/whiteboard?roomId=test-room&displayName=tester`, wrongPath, { origin });
+    socket.once('open', () => { socket.close(); resolve(true); });
+    socket.once('error', () => resolve(false));
+  });
+  assert.equal(response, false);
+});
+
 test('LiveKit token endpoint stays unavailable until the SFU is configured', async () => {
   const response = await fetch(`${baseUrl}/api/livekit/token`, {
     method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json' },
+    headers: { Origin: origin, Authorization: authorization, 'Content-Type': 'application/json' },
     body: JSON.stringify({ roomId: 'test-room', displayName: 'Participante' }),
   });
   assert.equal(response.status, 503);
@@ -110,7 +164,7 @@ test('LiveKit token endpoint stays unavailable until the SFU is configured', asy
 
   const lookup = await fetch(`${baseUrl}/api/livekit/resolve-room`, {
     method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json' },
+    headers: { Origin: origin, Authorization: authorization, 'Content-Type': 'application/json' },
     body: JSON.stringify({ code: 'abc12' }),
   });
   assert.equal(lookup.status, 503);
